@@ -1,0 +1,15 @@
+﻿# Core Agentic AI and workflow
+langgraph>=1.2,<2.0
+openai>=2.0,<4.0
+python-dotenv>=1.0,<2.0
+
+# Knowledge retrieval and vector database
+chromadb>=1.5,<2.0
+sentence-transformers>=5.0,<7.0
+pypdf>=6.0,<8.0
+
+# HTTP
+httpx>=0.27,<1.0
+
+# Testing
+pytest>=8.0,<10.0
