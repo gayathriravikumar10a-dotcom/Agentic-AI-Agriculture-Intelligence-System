@@ -70,3 +70,19 @@ def test_unknown_agent_type():
     )
 
     assert result["status"] == "invalid"
+def test_multiple_numerical_claims_flagged():
+    result = validate_agent_response(
+        "Apply 150 kg/ha fertilizer and irrigate after 3 days."
+    )
+
+    assert result["status"] == "needs_review"
+    assert len(result["warnings"]) > 0
+
+
+def test_report_without_numerical_claims_is_valid():
+    result = validate_agent_response(
+        "The soil needs organic matter. "
+        "Consult the local agricultural officer."
+    )
+
+    assert result["status"] == "valid"

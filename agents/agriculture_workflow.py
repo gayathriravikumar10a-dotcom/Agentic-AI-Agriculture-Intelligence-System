@@ -295,6 +295,7 @@ def crop_recommendation_node(state: FarmState) -> dict:
         water_availability=state["water_availability"],
         season=state["season"],
         location=state["location"],
+        current_crop=state.get("intended_crop"),
     )
 
     return {

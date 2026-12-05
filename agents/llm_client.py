@@ -1,23 +1,25 @@
-﻿import logging
+﻿
+import logging
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import (
-    OpenAI,
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
+    OpenAI,
     RateLimitError,
 )
 
-
 # --------------------------------------------------
-# Configuration
+# PROJECT CONFIGURATION
 # --------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 load_dotenv(PROJECT_ROOT / ".env")
 
 MODEL_NAME = os.getenv(
@@ -25,203 +27,276 @@ MODEL_NAME = os.getenv(
     "openrouter/free",
 ).strip()
 
+REQUEST_TIMEOUT = 45.0
+MAX_ATTEMPTS = 2
+RETRY_DELAY = 2.0
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
 logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------
-# Lazy OpenRouter Client
+# OPENROUTER CLIENT
 # --------------------------------------------------
 
-client = None
-
-
+@lru_cache(maxsize=1)
 def get_client():
-    """
-    Initialize the OpenRouter client only when an API
-    request is required.
-
-    This allows imports and offline tests to work
-    without an API key.
-    """
-    global client
-
-    if client is not None:
-        return client
+    """Initialize and cache the OpenRouter client."""
 
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
 
     if not api_key:
         raise ValueError(
             "OPENROUTER_API_KEY is missing. "
-            "Add it to the project root .env file."
+            "Please configure it in your .env file."
         )
 
-    model_name = os.getenv(
-        "OPENROUTER_MODEL",
-        "openrouter/free",
-    ).strip()
+    if not MODEL_NAME:
+        raise ValueError("OPENROUTER_MODEL cannot be empty.")
 
-    if not model_name:
-        raise ValueError(
-            "OPENROUTER_MODEL is empty. "
-            "Configure a valid model in the project root .env file."
-        )
-
-    client = OpenAI(
+    active_client = OpenAI(
         api_key=api_key,
-        base_url="https://openrouter.ai/api/v1",
-        timeout=45.0,
+        base_url=OPENROUTER_BASE_URL,
+        timeout=REQUEST_TIMEOUT,
         max_retries=0,
         default_headers={
-            "HTTP-Referer": (
-                "https://github.com/gayathriravikumar10a-dotcom/"
-                "Agentic-AI-Agriculture-Intelligence-System"
-            ),
+            "HTTP-Referer": "https://github.com",
             "X-Title": "Agentic AI Agriculture Intelligence System",
         },
     )
 
-    return client
+    logger.info(
+        "OpenRouter client initialized. "
+        "Timeout: %s seconds; SDK retries: 0",
+        REQUEST_TIMEOUT,
+    )
+
+    return active_client
 
 
 # --------------------------------------------------
-# Shared LLM Response Generator
+# BACKWARD-COMPATIBLE SHARED CLIENT
+# --------------------------------------------------
+
+class LazyClientProxy:
+    """Initialize the actual client only when it is accessed."""
+
+    def __getattr__(self, name):
+        return getattr(get_client(), name)
+
+
+client = LazyClientProxy()
+
+
+# --------------------------------------------------
+# LLM RESPONSE GENERATION
 # --------------------------------------------------
 
 def generate_llm_response(prompt: str) -> str:
-    """
-    Generate an AI response through OpenRouter.
+    """Generate an LLM response using OpenRouter."""
 
-    Handles temporary network and server failures,
-    rate limits, invalid responses, and unexpected errors.
-    """
+    if not isinstance(prompt, str):
+        return "Error: Prompt must be a string."
 
-    if not isinstance(prompt, str) or not prompt.strip():
-        return "Analysis failed: Prompt cannot be empty."
+    prompt = prompt.strip()
 
-    max_attempts = 2
+    if not prompt:
+        return "Error: Prompt cannot be empty."
 
-    for attempt in range(max_attempts):
+    try:
+        active_client = get_client()
+
+    except ValueError as error:
+        logger.error("LLM configuration error: %s", error)
+        return f"LLM configuration error: {error}"
+
+    except Exception:
+        logger.exception("Failed to initialize OpenRouter client.")
+        return "Error: Unable to initialize the LLM client."
+
+    operation_start = time.perf_counter()
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+
+        attempt_start = time.perf_counter()
+
+        logger.info(
+            "Starting OpenRouter request (attempt %s/%s)",
+            attempt,
+            MAX_ATTEMPTS,
+        )
 
         try:
-            active_client = get_client()
-
-            model_name = os.getenv(
-                "OPENROUTER_MODEL",
-                "openrouter/free",
-            ).strip()
-
-            if not model_name:
-                return (
-                    "Analysis failed: OPENROUTER_MODEL is empty. "
-                    "Configure a valid model."
-                )
-
             response = active_client.chat.completions.create(
-                model=model_name,
+                model=MODEL_NAME,
                 messages=[
                     {
                         "role": "user",
-                        "content": prompt.strip(),
+                        "content": prompt,
                     }
                 ],
-                temperature=0.3,
+            )
+
+            attempt_elapsed = time.perf_counter() - attempt_start
+
+            logger.info(
+                "API attempt %s completed in %.2f seconds",
+                attempt,
+                attempt_elapsed,
+            )
+
+            usage = getattr(response, "usage", None)
+
+            if usage is not None:
+                logger.info(
+                    "OpenRouter token usage | "
+                    "Prompt: %s | Completion: %s | Total: %s",
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
+                    getattr(usage, "total_tokens", None),
+                )
+            else:
+                logger.warning(
+                    "OpenRouter did not provide token usage information."
+                )
+
+            logger.info(
+                "OpenRouter response model: %s",
+                getattr(response, "model", "unknown"),
             )
 
             if not response.choices:
-                logger.warning(
-                    "OpenRouter returned no response choices."
-                )
-                return "Analysis failed: The model returned no choices."
+                logger.error("OpenRouter returned no response choices.")
+                return "Error: The LLM returned an empty response."
 
             content = response.choices[0].message.content
 
             if not isinstance(content, str) or not content.strip():
-                logger.warning(
-                    "OpenRouter returned an empty response."
-                )
-                return "Analysis failed: The model returned an empty response."
+                logger.error("OpenRouter returned empty response content.")
+                return "Error: The LLM returned empty response content."
+
+            total_elapsed = time.perf_counter() - operation_start
 
             logger.info(
-                "OpenRouter request completed successfully using model %s.",
-                model_name,
+                "LLM response generated successfully. "
+                "Total duration: %.2f seconds",
+                total_elapsed,
             )
 
             return content.strip()
 
-        except RateLimitError:
+        except RateLimitError as error:
+            elapsed = time.perf_counter() - attempt_start
+
             logger.warning(
-                "OpenRouter rate limit or quota reached."
+                "OpenRouter rate limit on attempt %s after %.2f seconds: %s",
+                attempt,
+                elapsed,
+                error,
             )
+
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_DELAY)
+                continue
 
             return (
-                "Analysis failed: OpenRouter rate limit or quota reached. "
-                "Please check your account and model availability."
+                "Error: OpenRouter rate limit or quota reached. "
+                "Please try again later."
             )
 
-        except APIConnectionError:
+        # IMPORTANT: Timeout must come before APIConnectionError.
+        except APITimeoutError as error:
+            elapsed = time.perf_counter() - attempt_start
+
             logger.warning(
-                "OpenRouter connection failed (attempt %s/%s).",
-                attempt + 1,
-                max_attempts,
+                "OpenRouter request timed out on attempt %s "
+                "after %.2f seconds: %s",
+                attempt,
+                elapsed,
+                error,
             )
 
-            if attempt < max_attempts - 1:
-                time.sleep(2)
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_DELAY)
                 continue
 
-            return "Analysis failed: Could not connect to OpenRouter."
+            return "Error: OpenRouter request timed out."
 
-        except APITimeoutError:
+        except APIConnectionError as error:
+            elapsed = time.perf_counter() - attempt_start
+
             logger.warning(
-                "OpenRouter request timed out (attempt %s/%s).",
-                attempt + 1,
-                max_attempts,
+                "OpenRouter connection failed on attempt %s "
+                "after %.2f seconds: %s",
+                attempt,
+                elapsed,
+                error,
             )
 
-            if attempt < max_attempts - 1:
-                time.sleep(2)
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_DELAY)
                 continue
 
-            return "Analysis failed: OpenRouter request timed out."
+            return "Error: Unable to connect to OpenRouter."
 
         except APIStatusError as error:
+            elapsed = time.perf_counter() - attempt_start
             status_code = error.status_code
 
-            logger.warning(
-                "OpenRouter API returned HTTP status %s.",
+            logger.error(
+                "OpenRouter API error. Status: %s; "
+                "attempt: %s; elapsed: %.2f seconds",
                 status_code,
+                attempt,
+                elapsed,
             )
 
-            retryable_statuses = {
-                408, 409, 500, 502, 503, 504
-            }
+            retryable = (
+                status_code in (408, 409, 429)
+                or status_code >= 500
+            )
 
-            if (
-                status_code in retryable_statuses
-                and attempt < max_attempts - 1
-            ):
-                time.sleep(2)
+            if retryable and attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_DELAY)
                 continue
 
             return (
-                "Analysis failed: OpenRouter API request failed. "
-                f"HTTP status: {status_code}."
+                f"Error: OpenRouter API returned status "
+                f"{status_code}."
             )
 
-        except ValueError as error:
-            logger.warning("LLM configuration error: %s", error)
-            return f"Analysis failed: {error}"
+        except Exception:
+            elapsed = time.perf_counter() - attempt_start
 
-        except Exception as error:
-            logger.error(
-                "Unexpected OpenRouter error: %s",
-                type(error).__name__,
+            logger.exception(
+                "Unexpected LLM error on attempt %s "
+                "after %.2f seconds.",
+                attempt,
+                elapsed,
             )
 
-            return (
-                "Analysis failed: An unexpected error occurred "
-                "while communicating with OpenRouter."
-            )
+            return "Error: An unexpected LLM generation error occurred."
 
-    return "Analysis failed: OpenRouter request could not be completed."
+    return "Error: LLM response generation failed."
+
+
+# --------------------------------------------------
+# LOCAL TEST
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    from agents.logger_config import configure_logging
+
+    configure_logging()
+
+    test_prompt = (
+        "Explain the importance of soil health "
+        "in sustainable agriculture in 100 words."
+    )
+
+    result = generate_llm_response(test_prompt)
+
+    print("\n========== LLM RESPONSE ==========\n")
+    print(result)

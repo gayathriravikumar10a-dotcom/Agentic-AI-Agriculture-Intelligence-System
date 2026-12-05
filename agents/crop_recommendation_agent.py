@@ -14,8 +14,9 @@ def recommend_crops(
     water_availability: str,
     season: str,
     location: str,
+    current_crop: str | None = None,
 ) -> str:
-    """Recommend suitable crops using RAG and an LLM."""
+    """Recommend crops using agricultural RAG and an LLM."""
 
     # Validate inputs
     if not isinstance(soil_type, str) or not soil_type.strip():
@@ -40,18 +41,33 @@ def recommend_crops(
     if not isinstance(location, str) or not location.strip():
         return "Invalid input: Location cannot be empty."
 
+    if current_crop is not None and (
+        not isinstance(current_crop, str) or not current_crop.strip()
+    ):
+        return "Invalid input: Current crop must be a non-empty string."
+
     soil_type = soil_type.strip()
     water_availability = water_availability.strip()
     season = season.strip()
     location = location.strip()
 
-    # Retrieve agricultural knowledge
+    if current_crop is not None:
+        current_crop = current_crop.strip()
+
+    # Retrieve knowledge using crop-specific context when available.
+    crop_context = (
+        f"The farmer is currently cultivating {current_crop}. "
+        if current_crop
+        else ""
+    )
+
     question = (
-        f"Suitable crops and crop varieties for {soil_type} soil "
-        f"with pH {soil_ph}, {water_availability}, "
-        f"during {season} season in {location}. "
-        f"Include crop suitability, soil requirements, "
-        f"water requirements, and cultivation considerations."
+        f"{crop_context}"
+        f"Assess crop suitability for {location}, "
+        f"with {soil_type} soil, pH {soil_ph}, "
+        f"{water_availability}, during {season} season. "
+        f"Find information relevant to these exact conditions. "
+        f"Include crop-specific soil, water, and cultivation guidance."
     )
 
     retrieval_available = True
@@ -73,7 +89,7 @@ def recommend_crops(
         results = []
         retrieval_available = False
 
-    # Prepare retrieved context
+    # Prepare retrieved context.
     context_parts = []
 
     for index, result in enumerate(results, start=1):
@@ -97,8 +113,8 @@ def recommend_crops(
     if context_parts:
         agricultural_context = "\n\n".join(context_parts)
         context_status = (
-            "Relevant agricultural reference information was retrieved. "
-            "Use it when applicable to the farm conditions."
+            "Agricultural reference information was retrieved. "
+            "Evaluate its relevance before using it."
         )
     else:
         agricultural_context = (
@@ -109,8 +125,28 @@ def recommend_crops(
         context_status = (
             "Retrieval was unavailable."
             if not retrieval_available
-            else "No relevant reference documents were found."
+            else "No reference information was retrieved."
         )
+
+    current_crop_instruction = (
+        f"""
+CURRENT CROP: {current_crop}
+
+Assess {current_crop} FIRST.
+
+- Explain whether the available evidence supports its suitability.
+- Do not silently replace it with another crop.
+- Identify missing information needed to assess it.
+- Present alternatives separately, only when justified.
+"""
+        if current_crop
+        else """
+CURRENT CROP: Not provided.
+
+Provide general crop options, clearly identifying uncertainty.
+Do not assume that the farmer is cultivating a particular crop.
+"""
+    )
 
     prompt = f"""
 You are the Crop Recommendation Agent in a multi-agent
@@ -123,6 +159,8 @@ FARM INFORMATION:
 - Water availability: {water_availability}
 - Season: {season}
 
+{current_crop_instruction}
+
 RETRIEVAL STATUS:
 {context_status}
 
@@ -131,35 +169,36 @@ AGRICULTURAL REFERENCE KNOWLEDGE:
 
 YOUR TASK:
 
-1. Suggest potentially suitable crops for the given conditions.
-2. Explain why each suggested crop may be suitable.
-3. Discuss soil, pH, water, and seasonal considerations.
-4. Identify any missing information that could affect the recommendation.
-5. Suggest useful soil tests or local information before final crop selection.
-6. Present practical considerations for the farmer.
+1. Assess the current crop first, if one was supplied.
+2. Suggest potentially suitable alternative crops separately.
+3. Explain the reasoning for each assessment.
+4. Discuss soil, pH, water, and seasonal considerations.
+5. Identify missing information affecting crop suitability.
+6. Suggest relevant soil tests and local information to obtain.
+7. Provide practical next steps for the farmer.
 
-IMPORTANT RULES:
+IMPORTANT EVIDENCE AND SAFETY RULES:
 
-- Use retrieved agricultural knowledge when relevant.
-- Treat retrieved documents as reference evidence, not guaranteed truth.
-- Distinguish retrieved information from general agricultural guidance.
-- Do not treat unrelated crop information as applicable.
-- Do not invent local weather, rainfall, or soil-test results.
+- Use retrieved information only when it is relevant to the crop
+  and conditions being discussed.
+- Do not use information about one crop as evidence for another.
+- Do not invent crop-specific facts, seed varieties, yield estimates,
+  fertilizer quantities, rainfall, or local soil conditions.
+- Distinguish retrieved evidence from general agricultural guidance.
+- If evidence is insufficient, explicitly say so.
 - Do not guarantee crop suitability or yield.
-- Do not prescribe exact fertilizer quantities without sufficient
+- Do not prescribe exact fertilizer quantities without adequate
   soil-test and crop-specific information.
-- If retrieval is unavailable, disclose this limitation.
+- Do not silently change the farmer's existing crop.
 - Mention reference source names when using retrieved information.
-- Consider the location and season, but do not invent local conditions.
-- Recommend confirming crop and seed variety suitability with
-  qualified local agricultural experts.
+- Recommend local expert verification before major farming decisions.
 
 LOCAL AGRICULTURAL SUPPORT IN KARNATAKA:
 - Raitha Samparka Kendra (RSK)
 - Krishi Vigyan Kendra (KVK)
 - Department of Agriculture officers
 
-Present the recommendation with clear headings and simple language.
+Use clear headings and simple language.
 """
 
     return generate_llm_response(prompt)
@@ -172,6 +211,7 @@ if __name__ == "__main__":
         water_availability="Moderate irrigation",
         season="Kharif",
         location="Karnataka, India",
+        current_crop="Maize",
     )
 
     print("\nCROP RECOMMENDATION REPORT")

@@ -1,5 +1,4 @@
-
-import re
+﻿import re
 from typing import Any
 
 
@@ -18,13 +17,28 @@ FAILURE_PHRASES = [
 AGRICULTURAL_UNITS = [
     "kg/ha",
     "kg per hectare",
+    "t/ha",
+    "tonnes/ha",
+    "tons/ha",
+    "g/ha",
     "g/l",
     "mg/l",
+    "mg/kg",
+    "ppm",
     "mm",
+    "cm",
+    "ml",
     "litres",
     "liters",
+    "litre",
+    "liter",
+    "kg",
+    "grams",
     "days",
+    "hours",
+    "minutes",
     "°c",
+    "degrees c",
     "ph",
     "percent",
     "%",
@@ -59,7 +73,11 @@ def validate_agent_response(
     required_sections: list[str] | None = None,
     agent_type: str | None = None,
 ) -> dict:
-    """Validate an AI agent report's basic content and structure."""
+    """Validate report structure and flag numerical claims for review.
+
+    This validator does not establish scientific accuracy or verify
+    recommendations against external agricultural evidence.
+    """
 
     issues = []
     warnings = []
@@ -86,14 +104,12 @@ def validate_agent_response(
 
     lowered_report = cleaned_report.lower()
 
-    # Detect API and agent failures.
     for phrase in FAILURE_PHRASES:
         if phrase in lowered_report:
             issues.append(
                 f"Agent response contains a failure message: '{phrase}'."
             )
 
-    # Check caller-provided required sections.
     if required_sections:
         for section in required_sections:
             if section.lower() not in lowered_report:
@@ -101,26 +117,21 @@ def validate_agent_response(
                     f"Required section is missing: {section}."
                 )
 
-    # Check agent-specific content.
     if agent_type:
         requirements = AGENT_REQUIREMENTS.get(agent_type)
 
         if requirements is None:
+            issues.append(f"Unknown agent type: {agent_type}.")
+        elif not any(
+            keyword in lowered_report
+            for keyword in requirements["keywords"]
+        ):
             issues.append(
-                f"Unknown agent type: {agent_type}."
+                "Missing expected content: "
+                + requirements["description"]
+                + "."
             )
-        else:
-            if not any(
-                keyword in lowered_report
-                for keyword in requirements["keywords"]
-            ):
-                issues.append(
-                    "Missing expected content: "
-                    + requirements["description"]
-                    + "."
-                )
 
-    # Detect incomplete placeholders.
     incomplete_phrases = [
         "insert here",
         "to be decided",
@@ -135,20 +146,28 @@ def validate_agent_response(
                 f"Possible incomplete content detected: '{phrase}'."
             )
 
-    # Flag numerical agricultural recommendations.
-    number_pattern = re.compile(
-        r"\b\d+(?:\.\d+)?\s*(?:"
-        + "|".join(
-            re.escape(unit) for unit in AGRICULTURAL_UNITS
+    units_pattern = "|".join(
+        sorted(
+            (re.escape(unit) for unit in AGRICULTURAL_UNITS),
+            key=len,
+            reverse=True,
         )
-        + r")\b",
+    )
+
+    number_pattern = re.compile(
+        r"(?<![\w.])\d+(?:\.\d+)?"
+        r"(?:\s|\u00a0|\u202f)*"
+        r"(?:" + units_pattern + r")(?!\w)",
         re.IGNORECASE,
     )
 
     numerical_claims = number_pattern.findall(cleaned_report)
 
     if numerical_claims:
-        unique_claims = sorted(set(numerical_claims))
+        unique_claims = sorted(
+            {claim.strip() for claim in numerical_claims},
+            key=str.lower,
+        )
 
         warnings.append(
             "Verify numerical agricultural recommendations against "
@@ -156,7 +175,6 @@ def validate_agent_response(
             + ", ".join(unique_claims)
         )
 
-    # Determine validation status.
     if issues:
         status = "invalid"
     elif warnings:
