@@ -1,6 +1,20 @@
 
+
 from agents.llm_client import generate_llm_response
 from knowledge.retriever import retrieve_agriculture_knowledge
+
+
+def _compact_report(report: str, max_chars: int = 1600) -> str:
+    """Keep specialist findings concise while preserving useful evidence."""
+    report = report.strip()
+
+    if len(report) <= max_chars:
+        return report
+
+    return (
+        report[:max_chars].rsplit(" ", 1)[0]
+        + "\n[Report shortened to keep farm planning efficient.]"
+    )
 
 
 def create_farm_plan(
@@ -11,9 +25,9 @@ def create_farm_plan(
     pest_disease_report: str,
     weather_irrigation_report: str,
 ) -> str:
-    """Integrate specialist-agent outputs into a prioritized farm plan."""
+    """Integrate specialist-agent outputs into a concise, prioritized farm plan."""
 
-    # Validate required inputs
+    # Validate required inputs.
     if not isinstance(location, str) or not location.strip():
         return "Invalid input: Location cannot be empty."
 
@@ -34,11 +48,16 @@ def create_farm_plan(
         if not isinstance(report, str) or not report.strip():
             return f"Invalid input: {report_name} report is missing."
 
-    # Retrieve additional agricultural knowledge
+    # Limit the amount of text passed to the local LLM.
+    compact_reports = {
+        name: _compact_report(report)
+        for name, report in reports.items()
+    }
+
+    # Retrieve a small amount of additional agricultural knowledge.
     question = (
-        f"Farm planning, crop management, soil health, pest prevention, "
-        f"irrigation, and agricultural risk management for {intended_crop} "
-        f"in {location}."
+        f"Practical farm management and risk prevention for "
+        f"{intended_crop} in {location}."
     )
 
     retrieval_available = True
@@ -46,7 +65,7 @@ def create_farm_plan(
     try:
         results = retrieve_agriculture_knowledge(
             question=question,
-            top_k=3,
+            top_k=2,
         )
 
         if not isinstance(results, list):
@@ -75,123 +94,98 @@ def create_farm_plan(
             and isinstance(content, str)
             and content.strip()
         ):
+            content = _compact_report(content, max_chars=700)
+
             context_parts.append(
-                f"Source {index}: {source}\n"
-                f"Content: {content}"
+                f"Reference {index}: {source.strip()}\n"
+                f"{content}"
             )
 
     if context_parts:
         agricultural_context = "\n\n".join(context_parts)
-
-        context_status = (
-            "Additional relevant agricultural reference documents "
-            "were retrieved."
-        )
+        context_status = "Relevant reference material was retrieved."
     else:
-        agricultural_context = (
-            "No additional agricultural reference documents "
-            "are currently available."
-        )
-
+        agricultural_context = "No additional reference material available."
         context_status = (
-            "Retrieval was unavailable."
+            "Knowledge retrieval was unavailable."
             if not retrieval_available
-            else "No additional relevant documents were found."
+            else "No relevant reference material was found."
         )
 
     prompt = f"""
-You are Agent 5: Farm Planning and Decision Making Agent
-in a five-agent Agentic AI Agriculture Intelligence System system.
+/no_think
 
-You are responsible for integrating the findings of four
-specialist agents into one practical farm management plan.
+You are the Farm Planning Agent in an Agentic AI Agriculture
+Intelligence System.
 
-FARM DETAILS:
-- Location: {location}
-- Farmer's intended crop: {intended_crop}
+Create a concise, practical farm management plan by integrating
+the four specialist reports.
 
-AGENT 1 â€” CROP RECOMMENDATION:
-{crop_recommendation}
+FARM DETAILS
+Location: {location}
+Farmer's selected crop: {intended_crop}
 
-AGENT 2 â€” SOIL HEALTH AND NUTRIENTS:
-{soil_health_report}
+CROP RECOMMENDATION
+{compact_reports["Crop recommendation"]}
 
-AGENT 3 â€” PEST AND PLANT DISEASE:
-{pest_disease_report}
+SOIL HEALTH
+{compact_reports["Soil health"]}
 
-AGENT 4 â€” WEATHER AND IRRIGATION:
-{weather_irrigation_report}
+PEST AND DISEASE
+{compact_reports["Pest and disease"]}
 
-ADDITIONAL AGRICULTURAL KNOWLEDGE:
-Retrieval status: {context_status}
+WEATHER AND IRRIGATION
+{compact_reports["Weather and irrigation"]}
 
+ADDITIONAL AGRICULTURAL REFERENCES
+Status: {context_status}
 {agricultural_context}
 
-YOUR RESPONSIBILITIES:
-
-1. Integrate all four specialist reports.
-2. Identify agreement and disagreement between agents.
-3. Prioritize important farm decisions.
-4. Identify missing information that could affect decisions.
-5. Convert recommendations into practical next steps.
-6. Highlight risks and suitable mitigation measures.
-
-IMPORTANT DECISION-MAKING RULES:
-
-- The farmer's intended crop is the selected crop.
-- Agent 1's recommendation is supporting information, not
-  permission to silently replace the farmer's chosen crop.
-- Give priority to reliable farm information and relevant evidence.
-- Identify conflicting recommendations explicitly.
-- Do not invent facts to resolve disagreements.
-- Distinguish confirmed information, possibilities, and assumptions.
-- If essential information is missing, explain what must be checked.
-- Use additional agricultural references only when relevant.
-- Do not invent weather forecasts, soil-test values, or market prices.
-- Do not guarantee crop yield or profit.
+DECISION RULES
+- Keep the farmer's selected crop as the intended crop.
+- Do not silently replace it with another crop.
+- Identify disagreements between specialist reports.
+- Distinguish reported facts from possibilities and assumptions.
+- Do not invent soil-test values, weather forecasts, prices, or yields.
 - Do not prescribe unsupported fertilizer or pesticide quantities.
-- Do not present general advice as a confirmed diagnosis.
-- Disclose when additional reference documents are unavailable.
+- Do not claim that a pest or disease is confirmed from symptoms alone.
+- Clearly identify missing information and necessary expert checks.
+- Use retrieved references only when relevant.
+- Never claim that unavailable weather or reference data was verified.
 
-OUTPUT FORMAT:
+OUTPUT FORMAT
 
-1. FARM SITUATION
-Summarize available farm information and missing details.
+1. FARM OVERVIEW
+Summarize the farm details and important missing information.
 
-2. CROP DECISION
-Explain how Agent 1's recommendation relates to the
-farmer's intended crop.
+2. CROP ASSESSMENT
+Explain the suitability of the farmer's selected crop using
+the crop recommendation and available evidence.
 
-3. BEFORE PLANTING
-List essential checks before purchasing seeds or preparing land.
+3. SOIL AND CROP MANAGEMENT
+Give the most important soil preparation, nutrient testing,
+and crop management actions.
 
-4. SOIL AND NUTRIENT MANAGEMENT
-Provide next steps based on Agent 2.
+4. PEST, DISEASE AND IRRIGATION PLAN
+Summarize monitoring, prevention, and water management actions.
+Do not present uncertain diagnoses as confirmed.
 
-5. PEST AND DISEASE MANAGEMENT
-Provide monitoring and prevention steps based on Agent 3.
+5. PRIORITIZED ACTION CHECKLIST
+Separate actions into:
+- Before planting
+- During crop growth
+- When expert consultation is required
 
-6. WATER AND WEATHER MANAGEMENT
-Provide practical next steps based on Agent 4.
+6. RISKS AND FINAL ASSESSMENT
+Identify the main risks, practical mitigation measures,
+and unresolved uncertainties.
 
-7. KEY RISKS AND MITIGATION
-Identify risks, their possible consequences, and ways to reduce them.
+For Karnataka, mention Raitha Samparka Kendra (RSK),
+Krishi Vigyan Kendra (KVK), or Department of Agriculture
+officers where local expert support is appropriate.
 
-8. PRIORITIZED ACTION CHECKLIST
-Organize actions into:
-- Immediate actions
-- Actions during crop growth
-- Actions requiring expert consultation
-
-9. LOCAL AGRICULTURAL SUPPORT
-For Karnataka, recommend Raitha Samparka Kendra (RSK),
-Krishi Vigyan Kendra (KVK), or Department of Agriculture officers.
-
-10. FINAL ASSESSMENT
-Summarize the most important decisions and remaining uncertainties.
-
-Use clear headings, concise explanations, and practical
-farmer-friendly language.
+Keep the report concise, structured, and farmer-friendly.
+Avoid repeating the specialist reports.
 """
 
     response = generate_llm_response(prompt)
@@ -199,8 +193,10 @@ farmer-friendly language.
     if not isinstance(response, str) or not response.strip():
         return "Farm planning analysis could not be generated."
 
-    if response.lower().startswith("analysis failed:"):
-        return response
+    if response.strip().lower().startswith(
+        ("error:", "analysis failed:", "llm configuration error:")
+    ):
+        return response.strip()
 
     return response.strip()
 
@@ -227,3 +223,4 @@ if __name__ == "__main__":
     print("\nFARM PLANNING AND RISK MANAGEMENT REPORT")
     print("=" * 50)
     print(plan)
+

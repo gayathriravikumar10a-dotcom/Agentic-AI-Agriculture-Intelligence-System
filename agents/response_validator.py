@@ -1,4 +1,5 @@
-﻿import re
+﻿
+import re
 from typing import Any
 
 
@@ -68,15 +69,58 @@ AGENT_REQUIREMENTS = {
 }
 
 
+# These checks identify potentially unsupported claims.
+# They do not prove that a recommendation is scientifically wrong.
+FARM_PLANNING_CHECKS = [
+    (
+        re.compile(
+            r"\bNPK\s*\d{1,3}\s*[-:]\s*\d{1,3}\s*[-:]\s*\d{1,3}\b",
+            re.IGNORECASE,
+        ),
+        "Specific NPK fertilizer formulation detected. "
+        "Verify it against soil-test results and local crop recommendations.",
+    ),
+    (
+        re.compile(
+            r"\b(?:apply|use|spray|add)\b.{0,100}"
+            r"\b(?:fertilizer|pesticide|insecticide|fungicide|herbicide)\b",
+            re.IGNORECASE,
+        ),
+        "Agricultural input recommendation detected. "
+        "Verify product selection and application instructions "
+        "with a qualified local agricultural expert.",
+    ),
+    (
+        re.compile(
+            r"\b(?:confirmed|definitely|certainly|diagnosed as|"
+            r"is infected with|has been infected by)\b",
+            re.IGNORECASE,
+        ),
+        "Definitive diagnostic language detected. "
+        "Check whether the available evidence supports a confirmed diagnosis.",
+    ),
+    (
+        re.compile(
+            r"\b(?:guaranteed yield|guaranteed profit|"
+            r"will definitely produce|will certainly produce)\b",
+            re.IGNORECASE,
+        ),
+        "A guaranteed agricultural outcome is claimed. "
+        "Avoid guaranteeing yield or profit.",
+    ),
+]
+
+
 def validate_agent_response(
     report: Any,
     required_sections: list[str] | None = None,
     agent_type: str | None = None,
 ) -> dict:
-    """Validate report structure and flag numerical claims for review.
+    """Validate report structure and flag claims requiring review.
 
-    This validator does not establish scientific accuracy or verify
-    recommendations against external agricultural evidence.
+    This validator checks response quality and potential risk indicators.
+    It does not establish scientific accuracy or verify recommendations
+    against external agricultural evidence.
     """
 
     issues = []
@@ -104,12 +148,14 @@ def validate_agent_response(
 
     lowered_report = cleaned_report.lower()
 
+    # 1. Detect LLM failures.
     for phrase in FAILURE_PHRASES:
         if phrase in lowered_report:
             issues.append(
                 f"Agent response contains a failure message: '{phrase}'."
             )
 
+    # 2. Check required sections.
     if required_sections:
         for section in required_sections:
             if section.lower() not in lowered_report:
@@ -117,6 +163,7 @@ def validate_agent_response(
                     f"Required section is missing: {section}."
                 )
 
+    # 3. Check expected agent-specific content.
     if agent_type:
         requirements = AGENT_REQUIREMENTS.get(agent_type)
 
@@ -132,6 +179,7 @@ def validate_agent_response(
                 + "."
             )
 
+    # 4. Detect incomplete content.
     incomplete_phrases = [
         "insert here",
         "to be decided",
@@ -146,6 +194,7 @@ def validate_agent_response(
                 f"Possible incomplete content detected: '{phrase}'."
             )
 
+    # 5. Detect numerical agricultural claims.
     units_pattern = "|".join(
         sorted(
             (re.escape(unit) for unit in AGRICULTURAL_UNITS),
@@ -175,6 +224,13 @@ def validate_agent_response(
             + ", ".join(unique_claims)
         )
 
+    # 6. Apply additional checks to the farm planning agent.
+    if agent_type == "farm_planning":
+        for pattern, warning_message in FARM_PLANNING_CHECKS:
+            if pattern.search(cleaned_report):
+                warnings.append(warning_message)
+
+    # 7. Determine validation status.
     if issues:
         status = "invalid"
     elif warnings:
@@ -189,3 +245,4 @@ def validate_agent_response(
         "warnings": warnings,
         "report": cleaned_report,
     }
+
