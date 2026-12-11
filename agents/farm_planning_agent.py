@@ -1,226 +1,253 @@
 
-
 from agents.llm_client import generate_llm_response
+from agents.response_validator import validate_citations
 from knowledge.retriever import retrieve_agriculture_knowledge
 
 
-def _compact_report(report: str, max_chars: int = 1600) -> str:
-    """Keep specialist findings concise while preserving useful evidence."""
-    report = report.strip()
+def _compact_report(report, max_chars=1600):
+    """Limit specialist report size before adding it to the farm plan prompt."""
+    if not isinstance(report, str):
+        return "No valid report available."
 
-    if len(report) <= max_chars:
-        return report
+    cleaned_report = report.strip()
 
-    return (
-        report[:max_chars].rsplit(" ", 1)[0]
-        + "\n[Report shortened to keep farm planning efficient.]"
-    )
+    if not cleaned_report:
+        return "No report available."
+
+    if len(cleaned_report) > max_chars:
+        return cleaned_report[:max_chars].rstrip() + "\n[Report truncated]"
+
+    return cleaned_report
 
 
-def create_farm_plan(
-    location: str,
-    intended_crop: str,
-    crop_recommendation: str,
-    soil_health_report: str,
-    pest_disease_report: str,
-    weather_irrigation_report: str,
-) -> str:
-    """Integrate specialist-agent outputs into a concise, prioritized farm plan."""
+def _prepare_references(results):
+    """Validate and normalize retrieved agricultural references."""
+    references = []
 
-    # Validate required inputs.
-    if not isinstance(location, str) or not location.strip():
-        return "Invalid input: Location cannot be empty."
+    if not isinstance(results, list):
+        return references
 
-    if not isinstance(intended_crop, str) or not intended_crop.strip():
-        return "Invalid input: Intended crop cannot be empty."
-
-    location = location.strip()
-    intended_crop = intended_crop.strip()
-
-    reports = {
-        "Crop recommendation": crop_recommendation,
-        "Soil health": soil_health_report,
-        "Pest and disease": pest_disease_report,
-        "Weather and irrigation": weather_irrigation_report,
-    }
-
-    for report_name, report in reports.items():
-        if not isinstance(report, str) or not report.strip():
-            return f"Invalid input: {report_name} report is missing."
-
-    # Limit the amount of text passed to the local LLM.
-    compact_reports = {
-        name: _compact_report(report)
-        for name, report in reports.items()
-    }
-
-    # Retrieve a small amount of additional agricultural knowledge.
-    question = (
-        f"Practical farm management and risk prevention for "
-        f"{intended_crop} in {location}."
-    )
-
-    retrieval_available = True
-
-    try:
-        results = retrieve_agriculture_knowledge(
-            question=question,
-            top_k=2,
-        )
-
-        if not isinstance(results, list):
-            results = []
-
-    except Exception as error:
-        print(
-            "Farm planning knowledge retrieval failed: "
-            f"{type(error).__name__}"
-        )
-        results = []
-        retrieval_available = False
-
-    context_parts = []
-
-    for index, result in enumerate(results, start=1):
+    for result in results:
         if not isinstance(result, dict):
             continue
 
-        source = result.get("source")
         content = result.get("content")
+        source = result.get("source", "Unknown")
+        distance = result.get("distance")
 
-        if (
-            isinstance(source, str)
-            and source.strip()
-            and isinstance(content, str)
-            and content.strip()
+        if not isinstance(content, str) or not content.strip():
+            continue
+
+        try:
+            distance = float(distance)
+        except (TypeError, ValueError):
+            continue
+
+        if not 0 <= distance <= 2:
+            continue
+
+        references.append({
+            "content": content.strip(),
+            "source": str(source),
+            "distance": distance,
+        })
+
+    return references
+
+
+def create_farm_plan(
+    location,
+    intended_crop,
+    crop_recommendation,
+    soil_health_report,
+    pest_disease_report,
+    weather_irrigation_report,
+):
+    """Generate an integrated farm plan using specialist reports and RAG."""
+
+    
+    # Preserve the existing validation messages expected by the tests.
+    if not isinstance(location, str) or not location.strip():
+        return "ERROR: Location cannot be empty."
+
+    if not isinstance(intended_crop, str) or not intended_crop.strip():
+        return "ERROR: Intended crop cannot be empty."
+
+    if not isinstance(crop_recommendation, str) or not crop_recommendation.strip():
+        return "ERROR: Crop recommendation report is missing."
+
+    if not isinstance(soil_health_report, str) or not soil_health_report.strip():
+        return "ERROR: Soil health report is missing."
+
+    if not isinstance(pest_disease_report, str) or not pest_disease_report.strip():
+        return "ERROR: Pest and disease report is missing."
+
+    if not isinstance(weather_irrigation_report, str) or not weather_irrigation_report.strip():
+        return "ERROR: Weather and irrigation report is missing."
+
+    specialist_reports = {
+        "Crop recommendation": crop_recommendation,
+        "Soil health assessment": soil_health_report,
+        "Pest and disease assessment": pest_disease_report,
+        "Weather and irrigation assessment": weather_irrigation_report,
+    }
+
+    failure_phrases = [
+        "analysis failed",
+        "could not complete its analysis",
+        "quota is currently exhausted",
+        "quota exceeded",
+        "rate limit",
+        "timed out",
+        "could not connect",
+        "api request failed",
+        "unexpected error occurred",
+    ]
+
+    for report_name, report in specialist_reports.items():
+        if any(
+            phrase in report.lower()
+            for phrase in failure_phrases
         ):
-            content = _compact_report(content, max_chars=700)
-
-            context_parts.append(
-                f"Reference {index}: {source.strip()}\n"
-                f"{content}"
+            return (
+                f"ERROR: Cannot generate farm plan because "
+                f"{report_name} failed: {report}"
             )
 
-    if context_parts:
-        agricultural_context = "\n\n".join(context_parts)
-        context_status = "Relevant reference material was retrieved."
-    else:
-        agricultural_context = "No additional reference material available."
-        context_status = (
-            "Knowledge retrieval was unavailable."
-            if not retrieval_available
-            else "No relevant reference material was found."
+    compact_reports = {
+        name: _compact_report(report)
+        for name, report in specialist_reports.items()
+    }
+
+    # Retrieve relevant agricultural knowledge.
+    try:
+        retrieved_results = retrieve_agriculture_knowledge(
+            question=(
+                f"Integrated farming recommendations for {intended_crop} "
+                f"in {location}, including soil management, "
+                f"pest monitoring, and irrigation."
+            ),
+            top_k=2,
+        )
+    except Exception as exc:
+        print(f"Knowledge retrieval warning: {exc}")
+        retrieved_results = []
+
+    references = _prepare_references(retrieved_results)
+
+    # Assign stable IDs to retrieved references.
+    reference_context = []
+
+    for index, reference in enumerate(references, start=1):
+        reference_id = f"R{index}"
+
+        reference_context.append(
+            f"[{reference_id}]\n"
+            f"Source: {reference['source']}\n"
+            f"Cosine distance: {reference['distance']:.4f}\n"
+            f"Content: {reference['content'][:700]}"
         )
 
+    reference_text = (
+        "\n\n".join(reference_context)
+        if reference_context
+        else "No external agricultural references were retrieved."
+    )
+
     prompt = f"""
-/no_think
+You are an agricultural farm-planning assistant.
 
-You are the Farm Planning Agent in an Agentic AI Agriculture
-Intelligence System.
-
-Create a concise, practical farm management plan by integrating
-the four specialist reports.
+Generate a practical integrated farm plan using the farm details,
+specialist reports, and retrieved agricultural references below.
 
 FARM DETAILS
 Location: {location}
-Farmer's selected crop: {intended_crop}
+Intended crop: {intended_crop}
 
-CROP RECOMMENDATION
+SPECIALIST REPORTS
+
+1. CROP RECOMMENDATION
 {compact_reports["Crop recommendation"]}
 
-SOIL HEALTH
-{compact_reports["Soil health"]}
+2. SOIL HEALTH
+{compact_reports["Soil health assessment"]}
 
-PEST AND DISEASE
-{compact_reports["Pest and disease"]}
+3. PEST AND DISEASE
+{compact_reports["Pest and disease assessment"]}
 
-WEATHER AND IRRIGATION
-{compact_reports["Weather and irrigation"]}
+4. WEATHER AND IRRIGATION
+{compact_reports["Weather and irrigation assessment"]}
 
-ADDITIONAL AGRICULTURAL REFERENCES
-Status: {context_status}
-{agricultural_context}
+RETRIEVED AGRICULTURAL REFERENCES
 
-DECISION RULES
-- Keep the farmer's selected crop as the intended crop.
-- Do not silently replace it with another crop.
-- Identify disagreements between specialist reports.
-- Distinguish reported facts from possibilities and assumptions.
-- Do not invent soil-test values, weather forecasts, prices, or yields.
-- Do not prescribe unsupported fertilizer or pesticide quantities.
-- Do not claim that a pest or disease is confirmed from symptoms alone.
-- Clearly identify missing information and necessary expert checks.
-- Use retrieved references only when relevant.
-- Never claim that unavailable weather or reference data was verified.
+{reference_text}
+
+IMPORTANT RULES
+
+1. Treat specialist reports as AI-generated assessments, not verified facts.
+2. Use retrieved references only when relevant.
+3. Cite references using their exact IDs, such as [R1] or [R2].
+4. Never invent reference IDs.
+5. A retrieved reference is not automatically proof of a claim.
+6. Cosine distance is not a confidence score.
+7. Do not invent fertilizer quantities, pesticide dosages, NPK values,
+   weather forecasts, crop yields, or market prices.
+8. Do not make confirmed pest or disease diagnoses without evidence.
+9. Clearly distinguish available information from assumptions.
+10. Explain when local agricultural expert verification is necessary.
 
 OUTPUT FORMAT
 
-1. FARM OVERVIEW
-Summarize the farm details and important missing information.
+# 1. Farm Overview
+# 2. Crop and Soil Management
+# 3. Pest and Disease Management
+# 4. Weather and Irrigation Planning
+# 5. Integrated Action Plan
+# 6. References and Limitations
 
-2. CROP ASSESSMENT
-Explain the suitability of the farmer's selected crop using
-the crop recommendation and available evidence.
-
-3. SOIL AND CROP MANAGEMENT
-Give the most important soil preparation, nutrient testing,
-and crop management actions.
-
-4. PEST, DISEASE AND IRRIGATION PLAN
-Summarize monitoring, prevention, and water management actions.
-Do not present uncertain diagnoses as confirmed.
-
-5. PRIORITIZED ACTION CHECKLIST
-Separate actions into:
-- Before planting
-- During crop growth
-- When expert consultation is required
-
-6. RISKS AND FINAL ASSESSMENT
-Identify the main risks, practical mitigation measures,
-and unresolved uncertainties.
-
-For Karnataka, mention Raitha Samparka Kendra (RSK),
-Krishi Vigyan Kendra (KVK), or Department of Agriculture
-officers where local expert support is appropriate.
-
-Keep the report concise, structured, and farmer-friendly.
-Avoid repeating the specialist reports.
+Generate a clear, structured, practical farm plan.
 """
 
     response = generate_llm_response(prompt)
 
-    if not isinstance(response, str) or not response.strip():
-        return "Farm planning analysis could not be generated."
+    if not isinstance(response, str):
+        return "ERROR: LLM returned an invalid response."
 
-    if response.strip().lower().startswith(
-        ("error:", "analysis failed:", "llm configuration error:")
+    cleaned_response = response.strip()
+
+    if not cleaned_response:
+        return "ERROR: LLM returned an empty farm plan."
+
+    # Preserve LLM/API failure responses.
+    if any(
+        phrase in cleaned_response.lower()
+        for phrase in failure_phrases
     ):
-        return response.strip()
+        return cleaned_response
 
-    return response.strip()
+    if cleaned_response.lower().startswith(
+        ("error:", "failed:", "exception:")
+    ):
+        return cleaned_response
 
+    # Validate citation IDs only.
+    # Structural and content validation remains in the workflow.
+    available_reference_ids = [
+        f"R{index}"
+        for index in range(1, len(references) + 1)
+    ]
 
-if __name__ == "__main__":
-    plan = create_farm_plan(
-        location="Karnataka, India",
-        intended_crop="Maize",
-        crop_recommendation=(
-            "Maize is a possible crop for the supplied conditions."
-        ),
-        soil_health_report=(
-            "Loamy soil with pH 6.5. Soil testing is recommended."
-        ),
-        pest_disease_report=(
-            "Monitor yellow leaves and inspect plants for pests and disease."
-        ),
-        weather_irrigation_report=(
-            "Moderate irrigation is available. "
-            "Check local rainfall forecasts."
-        ),
+    citation_result = validate_citations(
+        report=cleaned_response,
+        available_reference_ids=available_reference_ids,
     )
 
-    print("\nFARM PLANNING AND RISK MANAGEMENT REPORT")
-    print("=" * 50)
-    print(plan)
+    if not citation_result["is_valid"]:
+        invalid_references = citation_result["invalid_references"]
 
+        return (
+            "ERROR: Farm plan contains invalid citation references: "
+            + ", ".join(invalid_references)
+        )
+
+    return cleaned_response

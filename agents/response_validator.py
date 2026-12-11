@@ -69,8 +69,6 @@ AGENT_REQUIREMENTS = {
 }
 
 
-# These checks identify potentially unsupported claims.
-# They do not prove that a recommendation is scientifically wrong.
 FARM_PLANNING_CHECKS = [
     (
         re.compile(
@@ -84,7 +82,7 @@ FARM_PLANNING_CHECKS = [
         re.compile(
             r"\b(?:apply|use|spray|add)\b.{0,100}"
             r"\b(?:fertilizer|pesticide|insecticide|fungicide|herbicide)\b",
-            re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         ),
         "Agricultural input recommendation detected. "
         "Verify product selection and application instructions "
@@ -111,16 +109,67 @@ FARM_PLANNING_CHECKS = [
 ]
 
 
+def validate_citations(
+    report: str,
+    available_reference_ids: list[str],
+) -> dict:
+    """Check whether cited reference IDs exist in the retrieved references.
+
+    This checks citation integrity only, not semantic claim support.
+    """
+
+    cited_ids = set(
+        re.findall(r"\[(R\d+)\]", report, re.IGNORECASE)
+    )
+
+    available_ids = {
+        reference_id.upper()
+        for reference_id in available_reference_ids
+        if isinstance(reference_id, str)
+        and re.fullmatch(r"R\d+", reference_id, re.IGNORECASE)
+    }
+
+    normalized_citations = {
+        reference_id.upper() for reference_id in cited_ids
+    }
+
+    invalid_ids = sorted(normalized_citations - available_ids)
+    unused_ids = sorted(available_ids - normalized_citations)
+
+    warnings = []
+
+    if invalid_ids:
+        warnings.append(
+            "Unknown reference IDs cited: "
+            + ", ".join(invalid_ids)
+        )
+
+    if unused_ids:
+        warnings.append(
+            "Retrieved references were not cited: "
+            + ", ".join(unused_ids)
+        )
+
+    return {
+        "is_valid": not invalid_ids,
+        "cited_references": sorted(normalized_citations),
+        "available_references": sorted(available_ids),
+        "invalid_references": invalid_ids,
+        "unused_references": unused_ids,
+        "warnings": warnings,
+    }
+
+
 def validate_agent_response(
     report: Any,
     required_sections: list[str] | None = None,
     agent_type: str | None = None,
+    available_reference_ids: list[str] | None = None,
 ) -> dict:
-    """Validate report structure and flag claims requiring review.
+    """Validate response structure and flag claims requiring review.
 
-    This validator checks response quality and potential risk indicators.
-    It does not establish scientific accuracy or verify recommendations
-    against external agricultural evidence.
+    This validator checks structure, citation integrity, and risk indicators.
+    It does not establish scientific accuracy or semantic citation support.
     """
 
     issues = []
@@ -133,6 +182,7 @@ def validate_agent_response(
             "issues": ["Agent response must be a string."],
             "warnings": [],
             "report": "",
+            "citation_validation": None,
         }
 
     cleaned_report = report.strip()
@@ -144,6 +194,7 @@ def validate_agent_response(
             "issues": ["Agent returned an empty response."],
             "warnings": [],
             "report": "",
+            "citation_validation": None,
         }
 
     lowered_report = cleaned_report.lower()
@@ -224,13 +275,33 @@ def validate_agent_response(
             + ", ".join(unique_claims)
         )
 
-    # 6. Apply additional checks to the farm planning agent.
+    # 6. Farm planning risk checks.
     if agent_type == "farm_planning":
         for pattern, warning_message in FARM_PLANNING_CHECKS:
             if pattern.search(cleaned_report):
                 warnings.append(warning_message)
 
-    # 7. Determine validation status.
+    # 7. Citation integrity checks.
+    citation_validation = None
+
+    if available_reference_ids is not None:
+        if not isinstance(available_reference_ids, list):
+            issues.append(
+                "Available reference IDs must be provided as a list."
+            )
+        else:
+            citation_validation = validate_citations(
+                cleaned_report,
+                available_reference_ids,
+            )
+
+            if not citation_validation["is_valid"]:
+                issues.extend(citation_validation["warnings"])
+
+            elif citation_validation["unused_references"]:
+                warnings.extend(citation_validation["warnings"])
+
+    # 8. Determine validation status.
     if issues:
         status = "invalid"
     elif warnings:
@@ -244,5 +315,31 @@ def validate_agent_response(
         "issues": issues,
         "warnings": warnings,
         "report": cleaned_report,
+        "citation_validation": citation_validation,
     }
 
+
+if __name__ == "__main__":
+    sample_report = """
+    FARM PLAN
+
+    Maize requires appropriate soil management.
+    Apply fertilizer only after soil testing.
+
+    The reference recommends crop rotation [R1].
+    An unsupported reference is [R5].
+    """
+
+    result = validate_agent_response(
+        report=sample_report,
+        agent_type="farm_planning",
+        available_reference_ids=["R1", "R2"],
+    )
+
+    print("\nVALIDATION RESULT")
+    print("=" * 50)
+    print("Status:", result["status"])
+    print("Valid:", result["is_valid"])
+    print("Issues:", result["issues"])
+    print("Warnings:", result["warnings"])
+    print("Citation validation:", result["citation_validation"])

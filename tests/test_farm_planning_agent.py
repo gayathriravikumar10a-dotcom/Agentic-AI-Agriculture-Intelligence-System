@@ -26,6 +26,7 @@ def test_valid_input_returns_farm_plan():
             {
                 "source": "save_and_grow.pdf",
                 "content": "Maintain soil health through crop rotation.",
+                "distance": 0.25,
             }
         ],
     ), patch(

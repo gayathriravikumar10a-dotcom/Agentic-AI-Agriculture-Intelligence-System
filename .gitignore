@@ -27,3 +27,21 @@ Thumbs.db
 
 # Local agricultural datasets
 *.parquet
+
+# Python environment and cache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets
+.env
+**/.env
+
+# Frontend dependencies and build
+node_modules/
+**/node_modules/
+frontend/dist/
+
+# Local vector database
+knowledge/vector_store/

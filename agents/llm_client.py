@@ -23,52 +23,51 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 MODEL_NAME = os.getenv(
-    "OPENROUTER_MODEL",
-    "openrouter/free",
+    "OLLAMA_MODEL",
+    "qwen3:4b",
 ).strip()
 
-REQUEST_TIMEOUT = 45.0
+OLLAMA_BASE_URL = os.getenv(
+    "OLLAMA_BASE_URL",
+    "http://localhost:11434/v1",
+).strip()
+
+REQUEST_TIMEOUT = float(
+    os.getenv("OLLAMA_TIMEOUT", "180")
+)
+
 MAX_ATTEMPTS = 2
 RETRY_DELAY = 2.0
-
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------
-# OPENROUTER CLIENT
+# OLLAMA CLIENT
 # --------------------------------------------------
 
 @lru_cache(maxsize=1)
 def get_client():
-    """Initialize and cache the OpenRouter client."""
-
-    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-
-    if not api_key:
-        raise ValueError(
-            "OPENROUTER_API_KEY is missing. "
-            "Please configure it in your .env file."
-        )
+    """Initialize and cache the local Ollama client."""
 
     if not MODEL_NAME:
-        raise ValueError("OPENROUTER_MODEL cannot be empty.")
+        raise ValueError("OLLAMA_MODEL cannot be empty.")
+
+    if not OLLAMA_BASE_URL:
+        raise ValueError("OLLAMA_BASE_URL cannot be empty.")
 
     active_client = OpenAI(
-        api_key=api_key,
-        base_url=OPENROUTER_BASE_URL,
+        api_key="ollama",
+        base_url=OLLAMA_BASE_URL,
         timeout=REQUEST_TIMEOUT,
         max_retries=0,
-        default_headers={
-            "HTTP-Referer": "https://github.com",
-            "X-Title": "Agentic AI Agriculture Intelligence System",
-        },
     )
 
     logger.info(
-        "OpenRouter client initialized. "
-        "Timeout: %s seconds; SDK retries: 0",
+        "Ollama client initialized. "
+        "Model: %s | URL: %s | Timeout: %s seconds",
+        MODEL_NAME,
+        OLLAMA_BASE_URL,
         REQUEST_TIMEOUT,
     )
 
@@ -80,7 +79,7 @@ def get_client():
 # --------------------------------------------------
 
 class LazyClientProxy:
-    """Initialize the actual client only when it is accessed."""
+    """Initialize the actual client only when accessed."""
 
     def __getattr__(self, name):
         return getattr(get_client(), name)
@@ -94,7 +93,7 @@ client = LazyClientProxy()
 # --------------------------------------------------
 
 def generate_llm_response(prompt: str) -> str:
-    """Generate an LLM response using OpenRouter."""
+    """Generate an LLM response using local Ollama."""
 
     if not isinstance(prompt, str):
         return "Error: Prompt must be a string."
@@ -112,8 +111,8 @@ def generate_llm_response(prompt: str) -> str:
         return f"LLM configuration error: {error}"
 
     except Exception:
-        logger.exception("Failed to initialize OpenRouter client.")
-        return "Error: Unable to initialize the LLM client."
+        logger.exception("Failed to initialize Ollama client.")
+        return "Error: Unable to initialize the Ollama client."
 
     operation_start = time.perf_counter()
 
@@ -122,7 +121,7 @@ def generate_llm_response(prompt: str) -> str:
         attempt_start = time.perf_counter()
 
         logger.info(
-            "Starting OpenRouter request (attempt %s/%s)",
+            "Starting Ollama request (attempt %s/%s)",
             attempt,
             MAX_ATTEMPTS,
         )
@@ -141,8 +140,7 @@ def generate_llm_response(prompt: str) -> str:
             attempt_elapsed = time.perf_counter() - attempt_start
 
             logger.info(
-                "API attempt %s completed in %.2f seconds",
-                attempt,
+                "Ollama request completed in %.2f seconds",
                 attempt_elapsed,
             )
 
@@ -150,30 +148,26 @@ def generate_llm_response(prompt: str) -> str:
 
             if usage is not None:
                 logger.info(
-                    "OpenRouter token usage | "
+                    "Ollama token usage | "
                     "Prompt: %s | Completion: %s | Total: %s",
                     getattr(usage, "prompt_tokens", None),
                     getattr(usage, "completion_tokens", None),
                     getattr(usage, "total_tokens", None),
                 )
-            else:
-                logger.warning(
-                    "OpenRouter did not provide token usage information."
-                )
 
             logger.info(
-                "OpenRouter response model: %s",
+                "Ollama response model: %s",
                 getattr(response, "model", "unknown"),
             )
 
             if not response.choices:
-                logger.error("OpenRouter returned no response choices.")
+                logger.error("Ollama returned no response choices.")
                 return "Error: The LLM returned an empty response."
 
             content = response.choices[0].message.content
 
             if not isinstance(content, str) or not content.strip():
-                logger.error("OpenRouter returned empty response content.")
+                logger.error("Ollama returned empty response content.")
                 return "Error: The LLM returned empty response content."
 
             total_elapsed = time.perf_counter() - operation_start
@@ -187,10 +181,28 @@ def generate_llm_response(prompt: str) -> str:
             return content.strip()
 
         except RateLimitError as error:
+            logger.warning(
+                "Ollama request rate limited on attempt %s: %s",
+                attempt,
+                error,
+            )
+
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_DELAY)
+                continue
+
+            return (
+                 "Error: Ollama rate limit or quota reached. "
+                 "Please try again later."
+            )
+
+        # Timeout must come before APIConnectionError.
+        except APITimeoutError as error:
             elapsed = time.perf_counter() - attempt_start
 
             logger.warning(
-                "OpenRouter rate limit on attempt %s after %.2f seconds: %s",
+                "Ollama request timed out on attempt %s "
+                "after %.2f seconds: %s",
                 attempt,
                 elapsed,
                 error,
@@ -201,36 +213,14 @@ def generate_llm_response(prompt: str) -> str:
                 continue
 
             return (
-                "Error: OpenRouter rate limit or quota reached. "
-                "Please try again later."
+                "Error: Ollama request timed out. "
+                "The local model may need more processing time."
             )
-
-        # IMPORTANT: Timeout must come before APIConnectionError.
-        except APITimeoutError as error:
-            elapsed = time.perf_counter() - attempt_start
-
-            logger.warning(
-                "OpenRouter request timed out on attempt %s "
-                "after %.2f seconds: %s",
-                attempt,
-                elapsed,
-                error,
-            )
-
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(RETRY_DELAY)
-                continue
-
-            return "Error: OpenRouter request timed out."
 
         except APIConnectionError as error:
-            elapsed = time.perf_counter() - attempt_start
-
             logger.warning(
-                "OpenRouter connection failed on attempt %s "
-                "after %.2f seconds: %s",
+                "Unable to connect to Ollama on attempt %s: %s",
                 attempt,
-                elapsed,
                 error,
             )
 
@@ -238,18 +228,18 @@ def generate_llm_response(prompt: str) -> str:
                 time.sleep(RETRY_DELAY)
                 continue
 
-            return "Error: Unable to connect to OpenRouter."
+            return (
+                "Error: Unable to connect to Ollama. "
+                "Check that Ollama is running on localhost:11434."
+            )
 
         except APIStatusError as error:
-            elapsed = time.perf_counter() - attempt_start
             status_code = error.status_code
 
             logger.error(
-                "OpenRouter API error. Status: %s; "
-                "attempt: %s; elapsed: %.2f seconds",
+                "Ollama API error. Status: %s; attempt: %s",
                 status_code,
                 attempt,
-                elapsed,
             )
 
             retryable = (
@@ -262,18 +252,13 @@ def generate_llm_response(prompt: str) -> str:
                 continue
 
             return (
-                f"Error: OpenRouter API returned status "
-                f"{status_code}."
+                f"Error: Ollama API returned status {status_code}."
             )
 
         except Exception:
-            elapsed = time.perf_counter() - attempt_start
-
             logger.exception(
-                "Unexpected LLM error on attempt %s "
-                "after %.2f seconds.",
+                "Unexpected Ollama error on attempt %s.",
                 attempt,
-                elapsed,
             )
 
             return "Error: An unexpected LLM generation error occurred."
@@ -298,5 +283,5 @@ if __name__ == "__main__":
 
     result = generate_llm_response(test_prompt)
 
-    print("\n========== LLM RESPONSE ==========\n")
+    print("\n========== OLLAMA RESPONSE ==========\n")
     print(result)
